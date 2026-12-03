@@ -192,11 +192,78 @@ pub(crate) fn with_target(
             _ => ready_since = None,
         }
         if std::time::Instant::now() >= deadline {
-            anyhow::bail!("foreground pointer target did not acquire stable app/window focus");
+            anyhow::bail!(
+                "foreground pointer target did not acquire stable app/window focus: {}",
+                focus_holder(pid, wid)
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     with_guarded_target((pid, wid), action)
+}
+
+/// What held focus instead of the target, and the alerts and panels above it.
+pub(crate) fn focus_holder(pid: i32, wid: u32) -> String {
+    describe_focus(
+        &crate::windows::pointer_hit_windows(),
+        (pid, wid),
+        crate::apps::frontmost_pid(),
+        crate::ax::bindings::focused_window_id_of_pid(pid),
+        std::process::id() as i32,
+    )
+}
+
+/// Names apps, never window titles: another app's title can carry private
+/// text, or text written for an agent to read.
+fn describe_focus(
+    windows: &[WindowInfo],
+    (pid, wid): (i32, u32),
+    frontmost: Option<i32>,
+    focused: Option<u32>,
+    own_pid: i32,
+) -> String {
+    let name = |pid: i32| {
+        windows
+            .iter()
+            .find(|w| w.pid == pid && !w.app_name.is_empty())
+            .map(|w| format!("{} (pid {pid})", w.app_name))
+            .unwrap_or_else(|| format!("pid {pid}"))
+    };
+    let mut parts = vec![match frontmost {
+        Some(front) if front == pid => format!("{} was frontmost", name(pid)),
+        Some(front) => format!("{} was frontmost, not {}", name(front), name(pid)),
+        None => "no app was frontmost".to_owned(),
+    }];
+    match focused {
+        Some(id) if id == wid => {}
+        Some(id) => parts.push(format!("its focused window was {id}, not {wid}")),
+        None => parts.push(format!("it reported no focused window, not {wid}")),
+    }
+    let mut above: Vec<(i32, Vec<u32>)> = Vec::new();
+    for w in windows {
+        if !w.is_on_screen
+            || w.pid == pid
+            || w.pid == own_pid
+            || !crate::windows::floating_layer(w.layer)
+        {
+            continue;
+        }
+        match above.iter_mut().find(|(owner, _)| *owner == w.pid) {
+            Some((_, ids)) => ids.push(w.window_id),
+            None => above.push((w.pid, vec![w.window_id])),
+        }
+    }
+    if !above.is_empty() {
+        let owners: Vec<_> = above
+            .into_iter()
+            .map(|(owner, ids)| {
+                let ids: Vec<_> = ids.iter().map(u32::to_string).collect();
+                format!("{} window {}", name(owner), ids.join(", "))
+            })
+            .collect();
+        parts.push(format!("alerts or panels on screen: {}", owners.join("; ")));
+    }
+    parts.join("; ")
 }
 
 fn with_guarded_target(
@@ -267,6 +334,38 @@ mod tests {
         assert!(require_hit(&windows, (1, 10), (f64::NAN, 25.), hit).is_err());
         assert!(require_hit(&windows, (1, 10), (100., 25.), hit).is_err());
         assert!(require_hit(&windows, (1, 10), (25., 25.), None).is_err());
+    }
+    #[test]
+    fn a_focus_refusal_names_what_held_focus_without_titles() {
+        let named = |pid, id, layer, app: &str| WindowInfo {
+            app_name: app.into(),
+            title: "secret title".into(),
+            ..window(pid, id, 0, layer, 0.)
+        };
+        let windows = [
+            named(3, 30, 8, "UserNotificationCenter"),
+            named(3, 31, 8, "UserNotificationCenter"),
+            named(4, 40, 25, "Menu Extra"),
+            named(9, 90, 8, "driver"),
+            named(2, 20, 0, "Screen Sharing"),
+            named(1, 10, 0, "Device Hub"),
+        ];
+        let said = describe_focus(&windows, (1, 10), Some(2), Some(10), 9);
+        assert_eq!(
+            said,
+            "Screen Sharing (pid 2) was frontmost, not Device Hub (pid 1); \
+             alerts or panels on screen: UserNotificationCenter (pid 3) window 30, 31"
+        );
+        let said = describe_focus(&windows[4..], (1, 10), Some(1), Some(11), 9);
+        assert_eq!(
+            said,
+            "Device Hub (pid 1) was frontmost; its focused window was 11, not 10"
+        );
+        let said = describe_focus(&[], (1, 10), None, None, 9);
+        assert_eq!(
+            said,
+            "no app was frontmost; it reported no focused window, not 10"
+        );
     }
     #[test]
     fn event_target_is_cleared_after_error() {

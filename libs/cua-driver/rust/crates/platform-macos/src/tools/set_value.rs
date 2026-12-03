@@ -21,8 +21,9 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_number_attr, copy_string_attr, copy_url_attr,
-    kAXErrorSuccess, perform_action, set_number_attr, set_string_attr, AXUIElementRef,
+    copy_action_names, copy_bool_attr, copy_children, copy_number_attr, copy_string_attr,
+    copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr, set_string_attr,
+    AXUIElementRef,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -55,7 +56,9 @@ fn def() -> &'static ToolDef {
              any native NSPopUpButton.\n\
              \n\
              - **All other elements**: writes AXValue directly (sliders, steppers, \
-             date pickers, native text fields that expose settable AXValue).\n\
+             date pickers, native text fields that expose settable AXValue). \
+             On a slider or stepper, `increment` or `decrement` performs one \
+             such action instead, as its arrow keys do.\n\
              \n\
              - **A file's name as Finder lists it** (a text field carrying \
              AXFilename and a file URL, not being edited) or **as Finder's Get \
@@ -87,7 +90,7 @@ fn def() -> &'static ToolDef {
         }),
         read_only:   false,
         destructive: true,
-        idempotent:  true,
+        idempotent:  false,
         open_world:  true,
     })
 }
@@ -386,6 +389,8 @@ fn set_value_blocking(
                 changed: None,
             }
         })
+    } else if let Some(action) = step_action(&role, value) {
+        step_once(element, element_index, &role, action)
     } else {
         // Default path: write AXValue directly. Numeric controls (AXSlider /
         // AXStepper) reject a CFString with -25201 and need a CFNumber; text
@@ -422,6 +427,10 @@ fn set_value_blocking(
                 (Some(true), Some(false)) => " Value already matched; write was idempotent.",
                 (Some(true), _) => "",
                 (Some(false), _) => " Read-back did not confirm the value; verify via screenshot.",
+                (None, _) if steps(&role) => {
+                    " Value is not readable through AX; could not confirm. Its action may not \
+                     have fired: value \"increment\" or \"decrement\" steps it."
+                }
                 (None, _) => " Value is not readable through AX; could not confirm.",
             };
             Ok(SetValueOutcome {
@@ -494,6 +503,71 @@ fn classify_write(
     let verified = matches(after, requested);
     let changed = before.map(|before| !matches(after, before));
     (Some(verified), changed)
+}
+
+// ── One AXIncrement / AXDecrement step ───────────────────────────────────────
+
+/// Numeric roles, whose value can't be the word itself.
+fn steps(role: &str) -> bool {
+    matches!(role, "AXSlider" | "AXIncrementor" | "AXStepper")
+}
+
+fn step_action(role: &str, value: &str) -> Option<&'static str> {
+    if !steps(role) {
+        return None;
+    }
+    match value.trim() {
+        "increment" => Some("AXIncrement"),
+        "decrement" => Some("AXDecrement"),
+        _ => None,
+    }
+}
+
+fn step_once(
+    element: AXUIElementRef,
+    element_index: usize,
+    role: &str,
+    action: &'static str,
+) -> anyhow::Result<SetValueOutcome> {
+    if !unsafe { copy_action_names(element) }
+        .iter()
+        .any(|name| name == action)
+    {
+        anyhow::bail!("[{element_index}] {role} does not advertise {action}");
+    }
+    let before = unsafe { copy_number_attr(element, "AXValue") };
+    let err = unsafe { perform_action(element, action) };
+    if err != kAXErrorSuccess {
+        anyhow::bail!("{action} on [{element_index}] {role} failed with error {err}");
+    }
+    let after = unsafe { copy_number_attr(element, "AXValue") };
+    let (verified, changed) = classify_step(before, after, action);
+    let suffix = match verified {
+        Some(true) => "",
+        Some(false) => " Its value did not move that way; it may be at its limit.",
+        None => " Value is not readable through AX; could not confirm.",
+    };
+    Ok(SetValueOutcome {
+        detail: format!("✅ Set [{element_index}] {role} one step with {action}.{suffix}"),
+        verified,
+        changed,
+    })
+}
+
+fn classify_step(
+    before: Option<f64>,
+    after: Option<f64>,
+    action: &str,
+) -> (Option<bool>, Option<bool>) {
+    let (Some(before), Some(after)) = (before, after) else {
+        return (None, None);
+    };
+    let moved = if action == "AXIncrement" {
+        after > before
+    } else {
+        after < before
+    };
+    (Some(moved), Some(after != before))
 }
 
 // ── AXIncrement / AXDecrement stepping fallback ──────────────────────────────
@@ -752,10 +826,35 @@ fn hex_digit(n: u8) -> char {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_surface_trust, apply_verification_label, classify_write, file_name_needs_rename,
-        is_file_name_cell, is_get_info_name_field, SetValueOutcome, GET_INFO_RENAME_ROUTE,
-        LIST_RENAME_ROUTE,
+        apply_surface_trust, apply_verification_label, classify_step, classify_write,
+        file_name_needs_rename, is_file_name_cell, is_get_info_name_field, step_action,
+        SetValueOutcome, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
+
+    #[test]
+    fn step_words_reach_only_numeric_controls() {
+        for role in ["AXSlider", "AXIncrementor", "AXStepper"] {
+            assert_eq!(step_action(role, "increment"), Some("AXIncrement"));
+            assert_eq!(step_action(role, " decrement "), Some("AXDecrement"));
+            assert_eq!(step_action(role, "5"), None);
+        }
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXCell"] {
+            assert_eq!(step_action(role, "increment"), None);
+        }
+    }
+
+    #[test]
+    fn a_step_is_confirmed_only_by_its_own_direction() {
+        let up = |before, after| classify_step(before, after, "AXIncrement");
+        assert_eq!(up(Some(1.0), Some(2.0)), (Some(true), Some(true)));
+        assert_eq!(up(Some(1.0), Some(1.0)), (Some(false), Some(false)));
+        assert_eq!(up(Some(2.0), Some(1.0)), (Some(false), Some(true)));
+        assert_eq!(up(None, Some(1.0)), (None, None));
+        assert_eq!(
+            classify_step(Some(2.0), Some(1.0), "AXDecrement"),
+            (Some(true), Some(true))
+        );
+    }
 
     #[test]
     fn a_listed_file_name_is_a_file_name_cell() {

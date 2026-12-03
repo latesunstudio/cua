@@ -105,6 +105,11 @@ pub(crate) fn listable_windows_with_space_snapshot(on_screen_only: bool) -> Wind
 /// agent acts on through `list_windows`. Negative layers are the desktop.
 const LISTABLE_FLOATING_LAYERS: std::ops::RangeInclusive<i32> = 1..=19;
 
+/// Whether `layer` holds floating panels and system alerts.
+pub(crate) fn floating_layer(layer: i32) -> bool {
+    LISTABLE_FLOATING_LAYERS.contains(&layer)
+}
+
 /// Whether `list_windows` admits a window on `layer`. Above layer 0 only
 /// on-screen windows with a real size count: an off-screen or zero-size
 /// floating window is a parked panel no tool can act on.

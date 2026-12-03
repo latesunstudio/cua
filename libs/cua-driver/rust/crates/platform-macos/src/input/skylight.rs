@@ -893,10 +893,13 @@ pub fn with_foreground_hid_activation(
 
     make_exact_window_key(target_pid, target_wid);
     if !await_window_focused(target_pid, target_wid) {
+        let holder = super::pointer::focus_holder(target_pid, target_wid);
         if prev_ok {
             unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
         }
-        anyhow::bail!("exact target window did not become focused for foreground HID delivery");
+        anyhow::bail!(
+            "exact target window did not become focused for foreground HID delivery: {holder}"
+        );
     }
 
     let result = action();
