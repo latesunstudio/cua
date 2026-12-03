@@ -30,6 +30,11 @@ pub struct InvokeMenuTool;
 
 const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A chosen item's menu flashes and closes within a few hundred milliseconds,
+/// and its command runs as the menu closes, so an early cancel could lose it.
+const MENU_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+const MENU_CANCEL_TIMEOUT: Duration = Duration::from_millis(400);
+const MENU_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 unsafe fn set_messaging_timeout(element: AXUIElementRef) {
     let _ = AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS);
@@ -170,15 +175,29 @@ unsafe fn close_opened_menu(
     if crate::windows::new_menu_windows(pid, menus_before)? == 0 {
         return Some(true);
     }
-    let item = copy_element_attr(app, "AXMenuBar").and_then(|bar| {
-        set_messaging_timeout(bar);
-        let item = resolve_exact_prefix(bar, std::slice::from_ref(&top.to_owned())).ok();
-        CFRelease(bar as CFTypeRef);
-        item
-    });
-    let Some(item) = item else {
+    let Some(item) = top_item(app, top) else {
         return Some(false);
     };
+    cancel_item_menu(item);
+    CFRelease(item as CFTypeRef);
+    crate::windows::wait_for_new_menus_closed(pid, menus_before)
+}
+
+/// The menu bar item titled `top`, owned by the caller.
+unsafe fn top_item(app: AXUIElementRef, top: &str) -> Option<AXUIElementRef> {
+    let bar = copy_element_attr(app, "AXMenuBar")?;
+    set_messaging_timeout(bar);
+    let item = resolve_exact_prefix(bar, std::slice::from_ref(&top.to_owned())).ok();
+    CFRelease(bar as CFTypeRef);
+    if let Some(item) = item {
+        set_messaging_timeout(item);
+    }
+    item
+}
+
+/// AXCancel ends that item's menu and its submenus. No key is sent, so no
+/// other window can take it as its answer.
+unsafe fn cancel_item_menu(item: AXUIElementRef) {
     set_messaging_timeout(item);
     for child in copy_children(item) {
         set_messaging_timeout(child);
@@ -187,8 +206,69 @@ unsafe fn close_opened_menu(
         }
         CFRelease(child as CFTypeRef);
     }
+}
+
+/// Whether the menu bar item `top` still has its menu open. AppKit selects a
+/// menu bar item exactly while it tracks that item's menu. Menu windows don't
+/// tell: AppKit keeps their IDs from menu to menu, and apps draw their own
+/// popups on that layer. `None` when unreadable, as when the command quit the
+/// app or changed its menu bar.
+unsafe fn top_menu_open(app: AXUIElementRef, top: &str) -> Option<bool> {
+    let item = top_item(app, top)?;
+    let selected = copy_bool_attr(item, "AXSelected");
     CFRelease(item as CFTypeRef);
-    crate::windows::wait_for_new_menus_closed(pid, menus_before)
+    selected
+}
+
+/// What became of the menu after the app accepted its final item.
+#[derive(Debug, PartialEq, Eq)]
+enum MenuAfter {
+    /// Closed on its own, or unreadable.
+    Settled,
+    /// Stayed open until this call cancelled it.
+    Cancelled,
+    StillOpen,
+}
+
+fn settle_menu(
+    mut open: impl FnMut() -> Option<bool>,
+    cancel: impl FnOnce(),
+    close_timeout: Duration,
+    cancel_timeout: Duration,
+    interval: Duration,
+) -> MenuAfter {
+    let mut stays_open = |timeout: Duration| {
+        let deadline = std::time::Instant::now() + timeout;
+        while open() == Some(true) {
+            if std::time::Instant::now() >= deadline {
+                return true;
+            }
+            std::thread::sleep(interval);
+        }
+        false
+    };
+    if !stays_open(close_timeout) {
+        return MenuAfter::Settled;
+    }
+    cancel();
+    if stays_open(cancel_timeout) {
+        MenuAfter::StillOpen
+    } else {
+        MenuAfter::Cancelled
+    }
+}
+
+/// The failure for a path whose menu stayed open after its final action.
+fn menu_left_open(top: &str, after: &MenuAfter) -> Option<String> {
+    match after {
+        MenuAfter::Settled => None,
+        MenuAfter::Cancelled => Some(format!(
+            "invoke_menu: the {top} menu stayed open after its item was chosen, so this call closed it. The command may not have run, or the path names a menu rather than an item: look before trying again."
+        )),
+        MenuAfter::StillOpen => Some(format!(
+            "invoke_menu: the {top} menu stayed open after its item was chosen and could not be closed. The command may not have run, and the app runs no other menu command until that menu closes."
+        )),
+    }
 }
 
 /// The refusal for a path that failed after pressing a menu item, saying
@@ -212,7 +292,7 @@ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str
     order.iter().copied().find(|action| supports(action))
 }
 
-unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
+unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<MenuAfter, String> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
         return Err("invoke_menu: target application is unavailable".into());
@@ -276,6 +356,24 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
         }
         let closed = close_opened_menu(app, pid, &path[0], &menus_before);
         failure_after_press(error, &path[0], closed)
+    });
+
+    // The final action returns while the menu is still tracking. Confirm it
+    // closed before anything else acts: a menu left tracking swallows every
+    // later menu command, each reported as dispatched.
+    let result = result.map(|()| {
+        settle_menu(
+            || top_menu_open(app, &path[0]),
+            || {
+                if let Some(item) = top_item(app, &path[0]) {
+                    cancel_item_menu(item);
+                    CFRelease(item as CFTypeRef);
+                }
+            },
+            MENU_CLOSE_TIMEOUT,
+            MENU_CANCEL_TIMEOUT,
+            MENU_POLL_INTERVAL,
+        )
     });
 
     CFRelease(app as CFTypeRef);
@@ -460,7 +558,8 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
         }
         if now >= deadline {
             return Err(format!(
-                "invoke_menu: target window {window_id} did not become stably key and frontmost"
+                "invoke_menu: target window {window_id} did not become stably key and frontmost: {}",
+                crate::input::pointer::focus_holder(pid, window_id)
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -515,6 +614,7 @@ impl Tool for InvokeMenuTool {
             return refusal("invoke_menu: window_id does not belong to pid".into());
         }
 
+        let top = path[0].clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let prior_frontmost = live_frontmost_app().or_else(crate::apps::frontmost_pid);
             let prior_frontmost_window =
@@ -543,6 +643,20 @@ impl Tool for InvokeMenuTool {
         })
         .await;
 
+        let outcome = match outcome {
+            Ok(Ok(after)) => match menu_left_open(&top, &after) {
+                Some(message) => {
+                    return ToolResult::error(message).with_structured(serde_json::json!({
+                        "code": "menu_left_open",
+                        "effect": "unverifiable",
+                        "menu_open": after == MenuAfter::StillOpen,
+                    }))
+                }
+                None => Ok(Ok(())),
+            },
+            Ok(Err(error)) => Ok(Err(error)),
+            Err(error) => Err(error),
+        };
         match outcome {
             Ok(Ok(())) => ToolResult::text(
                 "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state.",
@@ -599,6 +713,60 @@ mod tests {
             assert!(failure_after_press(error(), "File", unconfirmed)
                 .ends_with("The File menu this call opened may still be open: press escape on the window before other input."));
         }
+    }
+
+    fn settle(mut reads: Vec<Option<bool>>) -> (MenuAfter, bool) {
+        let mut cancelled = false;
+        // The last reading repeats; zero timeouts read once before and once
+        // after the cancel.
+        let after = settle_menu(
+            || {
+                if reads.len() > 1 {
+                    reads.remove(0)
+                } else {
+                    reads[0]
+                }
+            },
+            || cancelled = true,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        (after, cancelled)
+    }
+
+    #[test]
+    fn a_menu_left_open_is_cancelled_and_reported() {
+        assert_eq!(settle(vec![Some(false)]), (MenuAfter::Settled, false));
+        assert_eq!(settle(vec![None]), (MenuAfter::Settled, false));
+        assert_eq!(
+            settle(vec![Some(true), Some(false)]),
+            (MenuAfter::Cancelled, true)
+        );
+        assert_eq!(settle(vec![Some(true)]), (MenuAfter::StillOpen, true));
+        assert!(menu_left_open("File", &MenuAfter::Settled).is_none());
+        for after in [MenuAfter::Cancelled, MenuAfter::StillOpen] {
+            assert!(menu_left_open("File", &after)
+                .unwrap()
+                .contains("File menu"));
+        }
+    }
+
+    #[test]
+    fn a_menu_that_closes_in_time_is_not_cancelled() {
+        let mut reads = 0;
+        let mut cancelled = false;
+        let after = settle_menu(
+            || {
+                reads += 1;
+                Some(reads < 4)
+            },
+            || cancelled = true,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!((after, cancelled, reads), (MenuAfter::Settled, false, 4));
     }
 
     #[test]
